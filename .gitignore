@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# macOS
+.DS_Store
+
+# Temporary Gremlin run outputs
+gremlin-spec.json
+gremlin-payloads.json
+gremlin-results.json
+*.log
+
+# Editor / local env
+.env
+.env.*
