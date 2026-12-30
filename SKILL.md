@@ -13,7 +13,7 @@ Gremlin pairs deterministic Python/Node scripts (for reproducible payload mutati
 2. **Never Bypass Rate Limits or Production Protections:** Keep `--max-requests` (default `200`), `--concurrency` (default `10`), and `--timeout-ms` (default `5000`) within approved bounds. Never disable or bypass the runner's `429`/`503` circuit breaker.
 3. **No Redirect Pivoting:** The runner refuses to follow HTTP redirects automatically; external redirect targets are flagged instead of pursued.
 4. **No Destructive Exploit Payloads:** Gremlin uses benign boundary markers (`probeTag: "non_exploit_boundary_probe"`) solely to verify input sanitization and error handling—never real exploit chains.
-5. **Credential Hygiene:** Always pass secrets via environment variables (`--auth-env ENV_VAR`). Pass non-secret custom headers via repeatable `--header "Name: Value"`. Never inline real tokens into reports or `curl` commands; verify sensitive headers (`Authorization`, `X-API-Key`, `Cookie`, `*Token*`, `*Secret*`) appear as `[REDACTED]`.
+5. **Credential Hygiene:** Always pass secrets via environment variables (`--auth-env ENV_VAR`). Pass non-secret custom headers via repeatable `--header "Name: Value"` (never inline secrets on the CLI). Verify sensitive request headers (`Authorization`, `Proxy-Authorization`, `X-API-Key`, `Cookie`, `*Token*`, `*Secret*`), query parameters (`api_key`, `token`, `access_token`, `secret`, `password`, `key`), JSON body fields (`password`, `token`, `secret`, `apiKey`, `api_key`, `client_secret`), and response snippets (`Set-Cookie` headers and sensitive JSON fields) appear as `[REDACTED]`.
 
 ## Deterministic 5-Step Execution Workflow
 
@@ -44,13 +44,12 @@ node scripts/runner.mjs \
   --payloads /tmp/gremlin-payloads.json \
   --dry-run
 ```
-Then execute:
+Then execute (`--allow-host` is optional for loopback hosts `127.0.0.1`, `localhost`, `::1`, and required for non-loopback hosts):
 ```bash
 node scripts/runner.mjs \
   --base-url http://127.0.0.1:4010 \
   --payloads /tmp/gremlin-payloads.json \
-  --out /tmp/gremlin-results.json \
-  --allow-host 127.0.0.1
+  --out /tmp/gremlin-results.json
 ```
 Pass `--fail-on-anomaly critical|high|any` in CI pipelines to return exit code `2` when findings meet or exceed that severity threshold. Check `metadata.abortedReason` in `/tmp/gremlin-results.json` to ensure the run was not prematurely halted by budget or throttling caps.
 

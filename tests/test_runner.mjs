@@ -8,7 +8,10 @@ import {
   estimateRequestCount,
   extractJsonFieldToken,
   isLoopbackHost,
+  redactBodyText,
   redactHeaders,
+  redactResponseSnippet,
+  redactUrl,
   runGremlin,
   shouldFailOnAnomaly,
   validateTargetUrl,
@@ -35,14 +38,22 @@ test("host allowlist defaults to loopback and rejects non-local without --allow-
 test("sensitive headers are redacted while Idempotency-Key is preserved, and curl truncates giant payloads", () => {
   const redacted = redactHeaders({
     Authorization: "Bearer secret-123",
+    "Proxy-Authorization": "Basic dXNlcjpwYXNz",
     "X-API-Key": "key-xyz",
     Cookie: "session=abc",
+    "Set-Cookie": "sid=xyz; HttpOnly",
+    "X-Custom-Token": "tok-999",
+    "X-Client-Secret": "sec-888",
     "Idempotency-Key": "idem-001",
     "Content-Type": "application/json",
   });
   assert.equal(redacted.Authorization, "[REDACTED]");
+  assert.equal(redacted["Proxy-Authorization"], "[REDACTED]");
   assert.equal(redacted["X-API-Key"], "[REDACTED]");
   assert.equal(redacted.Cookie, "[REDACTED]");
+  assert.equal(redacted["Set-Cookie"], "[REDACTED]");
+  assert.equal(redacted["X-Custom-Token"], "[REDACTED]");
+  assert.equal(redacted["X-Client-Secret"], "[REDACTED]");
   assert.equal(redacted["Idempotency-Key"], "idem-001");
 
   const huge = JSON.stringify({ customer_name: "A".repeat(1000) });
@@ -657,5 +668,142 @@ test("runner classifies slow responses exceeding timeoutMs as timeout with mediu
     assert.equal(result.summary.rootCauseClusters[0].severity, "medium");
   } finally {
     await new Promise((resolve) => slowServer.close(resolve));
+  }
+});
+
+test("runner redacts query params, JSON body secrets, and Set-Cookie snippets without breaking numeric precision", async () => {
+  // Query string redaction (preserves non-secret params and idempotency_key)
+  const cleanUrl = redactUrl(
+    "http://127.0.0.1:4010/orders?page=2&idempotency_key=idem-1&api_key=k1&token=t1&access_token=at1&secret=s1&password=p1&key=k2"
+  );
+  assert.equal(
+    cleanUrl,
+    "http://127.0.0.1:4010/orders?page=2&idempotency_key=idem-1&api_key=[REDACTED]&token=[REDACTED]&access_token=[REDACTED]&secret=[REDACTED]&password=[REDACTED]&key=[REDACTED]"
+  );
+
+  // Body JSON redaction (recursive + preserves unsafe integers & negative zero)
+  const nestedBody = redactBodyText(
+    JSON.stringify({
+      password: "pw1",
+      token: "tok1",
+      secret: "sec1",
+      apiKey: "ak1",
+      api_key: "ak2",
+      client_secret: "cs1",
+      nested: { access_token: "at_nested" },
+      idempotency_key: "idem-keep",
+      amount: 10.005,
+    })
+  );
+  assert.deepEqual(JSON.parse(nestedBody), {
+    password: "[REDACTED]",
+    token: "[REDACTED]",
+    secret: "[REDACTED]",
+    apiKey: "[REDACTED]",
+    api_key: "[REDACTED]",
+    client_secret: "[REDACTED]",
+    nested: { access_token: "[REDACTED]" },
+    idempotency_key: "idem-keep",
+    amount: 10.005,
+  });
+
+  const unsafeIntBody = redactBodyText('{"amount":9007199254740993,"password":"pw_big"}');
+  assert.match(unsafeIntBody, /9007199254740993/);
+  assert.doesNotMatch(unsafeIntBody, /pw_big/);
+  assert.match(unsafeIntBody, /"password":"\[REDACTED\]"/);
+
+  const negZeroBody = redactBodyText('{"amount":-0,"api_key":"ak_neg"}');
+  assert.match(negZeroBody, /"amount":-0/);
+  assert.doesNotMatch(negZeroBody, /ak_neg/);
+
+  // Response snippet redaction for Set-Cookie and JSON secrets
+  const snippet = redactResponseSnippet('{"error":"trace Set-Cookie: sid=leak123; HttpOnly","token":"resp_tok"}');
+  assert.doesNotMatch(snippet, /leak123/);
+  assert.doesNotMatch(snippet, /resp_tok/);
+  assert.match(snippet, /Set-Cookie: \[REDACTED\]/);
+  assert.match(snippet, /"token":"\[REDACTED\]"/);
+
+  // End-to-end check: zero leaks in serialized runGremlin output
+  const secretServer = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        "Set-Cookie": "session=header_cookie_leak; HttpOnly",
+      });
+      res.end('{"status":"ok","client_secret":"body_secret_leak","note":"Set-Cookie: inline_cookie_leak"}');
+    });
+  });
+  await new Promise((resolve) => secretServer.listen(0, "127.0.0.1", resolve));
+  const { port } = secretServer.address();
+
+  try {
+    const result = await runGremlin({
+      baseUrl: `http://127.0.0.1:${port}`,
+      payloads: {
+        seed: 42,
+        baselines: [],
+        cases: [
+          {
+            id: "sec_1",
+            method: "POST",
+            path: "/auth",
+            category: "structural_type",
+            label: "secret_redaction_probe",
+            targetField: "password",
+            pathParams: {},
+            queryParams: { api_key: "query_key_leak", token: "query_tok_leak", page: "1" },
+            headers: { "Proxy-Authorization": "Basic proxy_leak", "Idempotency-Key": "idem-safe" },
+            body: { password: "req_password_leak", apiKey: "req_apikey_leak", amount: 12.5 },
+            rawBody: null,
+            expectation: { expectedOutcome: "accept_or_reject_safely" },
+          },
+        ],
+        race_plans: [
+          {
+            id: "sec_race",
+            type: "duplicate_burst",
+            method: "POST",
+            path: "/auth",
+            pathTemplate: "/auth",
+            pathParams: {},
+            queryParams: { access_token: "race_query_leak" },
+            setupSteps: [],
+            verifyStep: null,
+            concurrency: 2,
+            requests: [
+              { headers: { "Proxy-Authorization": "Basic race_proxy_leak" }, body: { secret: "race_body_leak" } },
+              { headers: { "Proxy-Authorization": "Basic race_proxy_leak" }, body: { secret: "race_body_leak" } },
+            ],
+            invariant: { max2xx: 2 },
+          },
+        ],
+      },
+      maxRequests: 10,
+      concurrency: 2,
+      timeoutMs: 2000,
+    });
+
+    const serialized = JSON.stringify(result);
+    for (const leaked of [
+      "header_cookie_leak",
+      "body_secret_leak",
+      "inline_cookie_leak",
+      "query_key_leak",
+      "query_tok_leak",
+      "proxy_leak",
+      "req_password_leak",
+      "req_apikey_leak",
+      "race_query_leak",
+      "race_proxy_leak",
+      "race_body_leak",
+    ]) {
+      assert.equal(serialized.includes(leaked), false, `Found leaked secret: ${leaked}`);
+    }
+    assert.match(result.cases[0].curlCmd, /Idempotency-Key: idem-safe/);
+    assert.match(result.cases[0].curlCmd, /page=1/);
+    assert.match(result.raceResults[0].targetUrl, /access_token=\[REDACTED\]/);
+  } finally {
+    await new Promise((resolve) => secretServer.close(resolve));
   }
 });

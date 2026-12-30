@@ -48,6 +48,58 @@ export function validateTargetUrl(baseUrl, allowHosts = []) {
   return parsed;
 }
 
+const SENSITIVE_EXACT_QUERY_PARAMS = new Set([
+  "api_key",
+  "apikey",
+  "api-key",
+  "token",
+  "access_token",
+  "refresh_token",
+  "auth_token",
+  "id_token",
+  "secret",
+  "client_secret",
+  "password",
+  "passwd",
+  "key",
+  "auth",
+  "authorization",
+  "session",
+  "session_id",
+  "cookie",
+  "signature",
+  "sig",
+]);
+
+const SENSITIVE_EXACT_BODY_KEYS = new Set([
+  "password",
+  "passwd",
+  "token",
+  "access_token",
+  "accesstoken",
+  "refresh_token",
+  "refreshtoken",
+  "auth_token",
+  "authtoken",
+  "id_token",
+  "idtoken",
+  "secret",
+  "client_secret",
+  "clientsecret",
+  "api_key",
+  "apikey",
+  "x_api_key",
+  "authorization",
+  "proxy_authorization",
+  "cookie",
+  "set_cookie",
+  "credential",
+  "credentials",
+]);
+
+const SENSITIVE_BODY_KEY_HINT_RE =
+  /(password|passwd|token|secret|api[-_]?key|authorization|cookie|credential)/i;
+
 export function isSensitiveHeader(name) {
   const lower = String(name || "").trim().toLowerCase();
   if (!lower || lower === "idempotency-key") return false;
@@ -63,6 +115,134 @@ export function redactHeaders(headers) {
   return out;
 }
 
+export function isSensitiveQueryParam(name) {
+  const lower = String(name || "").trim().toLowerCase();
+  if (!lower || lower === "idempotency_key" || lower === "idempotency-key") return false;
+  if (SENSITIVE_EXACT_QUERY_PARAMS.has(lower)) return true;
+  return /(token|secret|password|passwd|api[-_]?key|client[-_]?secret|credential|authorization)/i.test(
+    lower
+  );
+}
+
+export function redactUrl(rawUrl) {
+  const text = String(rawUrl || "");
+  if (!text.includes("?")) return text;
+  let parsed;
+  try {
+    parsed = new URL(text);
+  } catch {
+    return text.replace(/([?&])([^=&]+)=([^&#]*)/g, (match, sep, key) => {
+      let decodedKey = key;
+      try {
+        decodedKey = decodeURIComponent(key);
+      } catch {
+        // Keep raw key
+      }
+      return isSensitiveQueryParam(decodedKey) ? `${sep}${key}=[REDACTED]` : match;
+    });
+  }
+  let changed = false;
+  const parts = [];
+  for (const [k, v] of parsed.searchParams.entries()) {
+    if (isSensitiveQueryParam(k)) {
+      changed = true;
+      parts.push(`${encodeURIComponent(k)}=[REDACTED]`);
+    } else {
+      parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(v)}`);
+    }
+  }
+  if (!changed) return text;
+  const hash = parsed.hash || "";
+  return `${parsed.origin}${parsed.pathname}?${parts.join("&")}${hash}`;
+}
+
+export function isSensitiveBodyKey(name) {
+  const lower = String(name || "").trim().toLowerCase();
+  if (!lower || lower === "idempotency_key" || lower === "idempotency-key" || lower === "idempotencykey") {
+    return false;
+  }
+  const normalized = lower.replace(/-/g, "_");
+  if (SENSITIVE_EXACT_BODY_KEYS.has(normalized)) return true;
+  return /(password|passwd|client_?secret|api_?key|access_?token|refresh_?token|auth_?token|id_?token|_token$|_secret$|authorization|set_?cookie|credential)/i.test(
+    normalized
+  );
+}
+
+function hasUnsafeOrRawJsonToken(text) {
+  return /(?:^|[\s:,\[\{])-0(?:$|[\s,\]\}])|\b\d{16,}\b|\bNaN\b/.test(text);
+}
+
+function redactTextHeaderPatterns(text) {
+  return String(text)
+    .replace(
+      /\b(set-cookie|cookie|proxy-authorization|authorization)\s*:\s*[^\r\n"]+/gi,
+      "$1: [REDACTED]"
+    )
+    .replace(/\b(Bearer)\s+[A-Za-z0-9._\-~+\/=]+/gi, "$1 [REDACTED]");
+}
+
+function redactSensitiveJsonFieldsFallback(text) {
+  // Preserves raw numeric literals (-0, 9007199254740993, NaN) and truncated JSON snippets.
+  return text.replace(
+    /("(?:\\.|[^"\\])*")\s*:\s*("(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null|"[^"\r\n]*$)/g,
+    (match, quotedKey) => {
+      let key;
+      try {
+        key = JSON.parse(quotedKey);
+      } catch {
+        return match;
+      }
+      if (!isSensitiveBodyKey(key)) return match;
+      return `${quotedKey}:"[REDACTED]"`;
+    }
+  );
+}
+
+export function redactBodyText(bodyText) {
+  if (bodyText === null || bodyText === undefined) return bodyText;
+  const text = String(bodyText);
+  if (!text) return text;
+
+  let out = redactTextHeaderPatterns(text);
+  if (!SENSITIVE_BODY_KEY_HINT_RE.test(out)) {
+    return out;
+  }
+
+  if (!hasUnsafeOrRawJsonToken(out)) {
+    try {
+      const parsed = JSON.parse(out);
+      let mutated = false;
+      const walk = (node) => {
+        if (Array.isArray(node)) return node.map(walk);
+        if (node !== null && typeof node === "object") {
+          const copy = {};
+          for (const [k, v] of Object.entries(node)) {
+            if (isSensitiveBodyKey(k)) {
+              mutated = true;
+              copy[k] = "[REDACTED]";
+            } else {
+              copy[k] = walk(v);
+            }
+          }
+          return copy;
+        }
+        return node;
+      };
+      const cleaned = walk(parsed);
+      return mutated ? JSON.stringify(cleaned) : out;
+    } catch {
+      // Fall through to raw regex redaction for truncated or non-JSON bodies
+    }
+  }
+
+  return redactSensitiveJsonFieldsFallback(out);
+}
+
+export function redactResponseSnippet(bodyText, maxLen = 300) {
+  const redacted = redactBodyText(bodyText || "");
+  return String(redacted).slice(0, maxLen);
+}
+
 function shellEscapeSingle(str) {
   return `'${String(str).replace(/'/g, `'\\''`)}'`;
 }
@@ -75,21 +255,23 @@ function makeTerminalSafeJsonText(rawText) {
 }
 
 export function buildCurlCmd({ method, url, headers, bodyText }) {
+  const safeUrl = redactUrl(url);
   const safeHeaders = redactHeaders(headers);
-  const parts = [`curl -i -sS -X ${method}`, shellEscapeSingle(url)];
+  const parts = [`curl -i -sS -X ${method}`, shellEscapeSingle(safeUrl)];
   for (const [k, v] of Object.entries(safeHeaders)) {
     parts.push("-H", shellEscapeSingle(`${k}: ${v}`));
   }
   if (bodyText !== null && bodyText !== undefined) {
-    const bytes = Buffer.byteLength(bodyText, "utf8");
+    const safeBody = redactBodyText(bodyText);
+    const bytes = Buffer.byteLength(safeBody, "utf8");
     if (bytes > 512) {
-      const preview = makeTerminalSafeJsonText(bodyText.slice(0, 120));
+      const preview = makeTerminalSafeJsonText(safeBody.slice(0, 120));
       parts.push(
         "-d",
         shellEscapeSingle(`${preview}... /* truncated ${bytes} bytes total */`)
       );
     } else {
-      parts.push("-d", shellEscapeSingle(makeTerminalSafeJsonText(bodyText)));
+      parts.push("-d", shellEscapeSingle(makeTerminalSafeJsonText(safeBody)));
     }
   }
   return parts.join(" ");
@@ -639,7 +821,7 @@ export async function runGremlin({
       status: resp.status,
       latencyMs: resp.latencyMs,
       anomaly,
-      responseSnippet: resp.bodyText.slice(0, 300),
+      responseSnippet: redactResponseSnippet(resp.bodyText, 300),
       curlCmd: buildCurlCmd({ method: base.method, url, headers, bodyText }),
     });
   }
@@ -690,7 +872,7 @@ export async function runGremlin({
         anomalyDetail: classified.detail,
         secondaryAnomalies: classified.secondaryAnomalies,
         probeTag: tc.probeTag || null,
-        responseSnippet: resp.bodyText.slice(0, 300),
+        responseSnippet: redactResponseSnippet(resp.bodyText, 300),
         curlCmd: buildCurlCmd({ method: tc.method, url, headers, bodyText }),
       };
     }
@@ -883,7 +1065,7 @@ export async function runGremlin({
       type: plan.type,
       method: plan.method,
       path: plan.path,
-      targetUrl: burstUrl,
+      targetUrl: redactUrl(burstUrl),
       executedCount: responses.length,
       statuses,
       twoXxCount: twoXxResponses.length,
